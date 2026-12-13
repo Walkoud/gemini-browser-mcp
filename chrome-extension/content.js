@@ -53,20 +53,31 @@ async function doInject(prompt, requestId) {
   // 2. Count existing response containers before sending
   const initialCount = document.querySelectorAll(".response-container").length;
 
-  // 3. Paste prompt
+  // 3. Paste prompt (clear leftovers from a previous unsent attempt first)
   inputEl.focus();
+  document.execCommand("selectAll", false, null);
+  document.execCommand("delete", false, null);
   document.execCommand("insertText", false, prompt);
   inputEl.dispatchEvent(new Event("input", { bubbles: true }));
   await sleep(800);
 
-  // 4. Click send button
-  const sendBtn = findSendButton();
-  if (!sendBtn) throw new Error("Send button not found");
-  sendBtn.click();
+  // 4. Click send button (wait until it becomes enabled); fall back to Enter
+  const sendBtn = await waitForSendButton(5000);
+  if (sendBtn) {
+    sendBtn.click();
+  } else {
+    console.warn("[Gemini Bridge] Send button not found, falling back to Enter key");
+  }
+  if (!sendBtn || !(await waitForSent(inputEl, initialCount, 4000))) {
+    pressEnter(inputEl);
+    if (!(await waitForSent(inputEl, initialCount, 4000))) {
+      throw new Error("Prompt was not sent (send button not found or not clickable; UI may have changed)");
+    }
+  }
 
   // 5. Wait for new response container to appear and stabilize
   const response = await waitForNewResponse(initialCount, timeoutMs);
-  if (!response) throw new Error("No response text extracted");
+  if (!response) throw new Error("No response text extracted (timed out waiting for Gemini's reply)");
 
   chrome.runtime.sendMessage({
     action: "response",
@@ -89,27 +100,64 @@ function findInput() {
   return null;
 }
 
+const SEND_LABELS = ["send", "envoyer", "傳送", "送出", "提交", "发送", "發送", "送信", "전송", "enviar", "senden", "invia"];
+const NOT_SEND_LABELS = ["stop", "停止", "microphone", "麥克風", "麦克风", "voice", "語音", "upload", "上傳", "上传", "tool", "工具", "menu", "選單"];
+
+function isVisibleEnabled(el) {
+  return el && el.offsetParent !== null && !el.disabled && el.getAttribute("aria-disabled") !== "true";
+}
+
+function labelOf(el) {
+  return ((el.getAttribute("aria-label") || "") + " " + (el.getAttribute("mattooltip") || "") + " " + (el.title || "")).toLowerCase();
+}
+
 function findSendButton() {
-  const selectors = [
-    "button[aria-label*='Envoyer']",
-    "button[aria-label*='envoyer']",
-    "button[aria-label*='Send']",
-    "button[aria-label*='send']",
-  ];
-  for (const sel of selectors) {
+  // 1. Known class names used by Gemini web
+  for (const sel of ["button.send-button", "button[class*='send-button']", "[data-test-id='send-button']"]) {
     const el = document.querySelector(sel);
-    if (el && el.offsetParent !== null) return el;
+    if (isVisibleEnabled(el) && !NOT_SEND_LABELS.some((w) => labelOf(el).includes(w))) return el;
   }
-  // Fallback: last visible non-stop button near the input area
-  const area = document.querySelector("rich-textarea")?.closest("div[class*='container']");
-  if (area) {
-    const btns = [...area.querySelectorAll("button:not([disabled])")];
-    for (let i = btns.length - 1; i >= 0; i--) {
-      if (btns[i].offsetParent !== null &&
-          !btns[i].ariaLabel?.toLowerCase().includes("stop")) return btns[i];
-    }
+  // 2. Localized aria-label / tooltip (zh-TW UI uses e.g. 「傳送訊息」)
+  for (const btn of document.querySelectorAll("button")) {
+    if (!isVisibleEnabled(btn)) continue;
+    const label = labelOf(btn);
+    if (!label.trim() || NOT_SEND_LABELS.some((w) => label.includes(w))) continue;
+    if (SEND_LABELS.some((w) => label.includes(w))) return btn;
+  }
+  // 3. Material icon inside the button
+  for (const icon of document.querySelectorAll("mat-icon[fonticon='send'], mat-icon[data-mat-icon-name='send'], mat-icon[fonticon='arrow_upward']")) {
+    const btn = icon.closest("button");
+    if (isVisibleEnabled(btn)) return btn;
   }
   return null;
+}
+
+async function waitForSendButton(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const btn = findSendButton();
+    if (btn) return btn;
+    await sleep(250);
+  }
+  return null;
+}
+
+function pressEnter(el) {
+  el.focus();
+  for (const type of ["keydown", "keypress", "keyup"]) {
+    el.dispatchEvent(new KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+  }
+}
+
+// Sent = a new response/query container appeared, or the input was cleared by Gemini.
+async function waitForSent(inputEl, initialCount, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (document.querySelectorAll(".response-container").length > initialCount) return true;
+    if (!(inputEl.innerText || inputEl.value || "").trim()) return true;
+    await sleep(250);
+  }
+  return false;
 }
 
 async function waitForNewResponse(initialCount, timeoutMs) {
@@ -145,8 +193,9 @@ async function waitForNewResponse(initialCount, timeoutMs) {
     setTimeout(() => {
       obs.disconnect();
       if (stableTimer) clearTimeout(stableTimer);
-      const text = extractLatestResponse();
-      resolve(text);
+      // Only accept text from a NEW response container; never fall back to the whole page (sidebar/history leak).
+      const containers = document.querySelectorAll(".response-container");
+      resolve(containers.length > initialCount ? extractLatestResponse() : "");
     }, timeoutMs);
   });
 }
@@ -167,5 +216,5 @@ function extractLatestResponse() {
     }
   }
 
-  return document.body.innerText.substring(Math.max(0, document.body.innerText.length - 5000));
+  return "";
 }
